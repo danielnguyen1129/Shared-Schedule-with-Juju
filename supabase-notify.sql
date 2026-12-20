@@ -61,6 +61,12 @@ select cron.schedule('schedule-reminders', '* * * * *', $cron$
   select net.http_post(
     url := 'https://whcfthvbpomlfbeqvyad.supabase.co/functions/v1/notify',
     headers := '{"Content-Type": "application/json"}'::jsonb,
+    timeout_milliseconds := 30000,
     body := jsonb_build_object('type', 'reminders', 'code', 'YOUR-PASSCODE')
   );
 $cron$);
+
+-- Checking reminders (run any time in the SQL editor):
+--   select jobname, schedule, active from cron.job;                       -- schedule must be * * * * *
+--   select status, return_message, start_time from cron.job_run_details order by start_time desc limit 5;
+--   select created, status_code, timed_out, error_msg, content from net._http_response order by created desc limit 5;

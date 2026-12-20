@@ -73,7 +73,7 @@ const fmtTime = (t: string) => { let [h, m] = t.split(":").map(Number); const ap
 // Reminders that are due for one person right now (fire if due within the last 10 minutes).
 export function dueReminders(events: Ev[], person: string, tz: string, at = new Date(), prefs: Prefs = DEFAULT_PREFS) {
   const now = localNow(tz, at);
-  const out: { key: string; title: string; body: string }[] = [];
+  const out: { key: string; title: string; body: string; ttl?: number }[] = [];
   const due = (m: number) => m <= now.min && m > now.min - 10;
   for (const day of [addDays(now.date, -1), now.date, addDays(now.date, 1), addDays(now.date, 2)]) {
     for (const e of events) {
@@ -87,8 +87,10 @@ export function dueReminders(events: Ev[], person: string, tz: string, at = new 
       const tag = e.who === "both" ? " · together" : "";
       if (e.start_time) {
         const when = `${fmtTime(e.start_time)}${e.end_time ? "–" + fmtTime(e.end_time) : ""}`;
+        const start = wallMin(day, e.start_time);
         for (const [k, mins, label] of OFFSETS) {
-          if (prefs[k] && due(wallMin(day, e.start_time) - mins)) out.push({ key: `ev|${e.id}|${day}|${mins}`, title: `${label}: ${e.title}`, body: `${when}${tag}` });
+          // Never send "In 1 min" / "In 5 min" etc. once the event has already started (a late run would mislead).
+          if (prefs[k] && due(start - mins) && start > now.min) out.push({ key: `ev|${e.id}|${day}|${mins}`, title: `${label}: ${e.title}`, body: `${when}${tag}`, ttl: Math.max(60, (start - now.min) * 60) });
         }
       } else {
         if (due(wallMin(day, "08:00"))) out.push({ key: `ev|${e.id}|${day}|8am`, title: `Today: ${e.title}`, body: "All day" + tag });
@@ -151,10 +153,11 @@ if (import.meta.main) Deno.serve(async (req) => {
   let subs: Sub[];
   try { subs = await rpc("list_push"); } catch { return reply({ error: "Wrong passcode, or supabase-notify.sql hasn't been run." }, 401); }
 
-  const send = async (s: Sub, title: string, text: string, tag?: string) => {
+  // urgency "high" so iPhones deliver right away instead of batching (matters for 1-min reminders and timers).
+  const send = async (s: Sub, title: string, text: string, tag?: string, ttl = 3600) => {
     try {
       const { endpoint, keys } = s.sub;
-      await webpush.sendNotification({ endpoint, keys }, JSON.stringify({ title, body: text, url: APP_URL, tag }), { TTL: 3600 });
+      await webpush.sendNotification({ endpoint, keys }, JSON.stringify({ title, body: text, url: APP_URL, tag }), { TTL: ttl, urgency: "high" });
       return true;
     } catch (err) {
       const status = (err as { statusCode?: number }).statusCode;
@@ -193,12 +196,19 @@ if (import.meta.main) Deno.serve(async (req) => {
         if (fresh) await fireTimers([fresh]); // skip if it was cancelled meanwhile
       }
     })().catch(() => {}));
+    const at = new Date();
+    const log: string[] = [];
     for (const s of subs) {
-      for (const r of dueReminders(events, s.person, s.tz, new Date(), { ...DEFAULT_PREFS, ...(s.sub.prefs ?? {}) })) {
-        if (await rpc("mark_sent", { p_key: `${s.endpoint.slice(-40)}|${r.key}` })) { if (await send(s, r.title, r.body, r.key)) sent++; }
+      const prefs = { ...DEFAULT_PREFS, ...(s.sub.prefs ?? {}) };
+      for (const r of dueReminders(events, s.person, s.tz, at, prefs)) {
+        if (!(await rpc("mark_sent", { p_key: `${s.endpoint.slice(-40)}|${r.key}` }))) continue;
+        const ok = await send(s, r.title, r.body, r.key, r.ttl);
+        if (ok) sent++;
+        log.push(`${s.person}: ${r.title} -> ${ok ? "sent" : "FAILED"}`);
       }
     }
-    return reply({ sent });
+    // Shows up in net._http_response.content, handy for checking reminders from the SQL editor.
+    return reply({ sent, at: at.toISOString(), phones: subs.map((s) => `${s.person} ${s.tz} ${Object.entries({ ...DEFAULT_PREFS, ...(s.sub.prefs ?? {}) }).filter(([, v]) => v).map(([k]) => k).join(",")}`), log });
   }
 
   const title = (body.title ?? "Our Schedule").slice(0, 100), text = (body.text ?? "").slice(0, 300);
